@@ -1,0 +1,458 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>D100 ERG + HR Mobile</title>
+  <style>
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    body {
+      margin: 0;
+      padding: 12px;
+      background: #121212;
+      color: #f0f0f0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      display: flex;
+      flex-direction: column;
+      min-height: 100vh;
+      gap: 10px;
+    }
+    .row { display: flex; gap: 8px; width: 100%; }
+    button {
+      border: 1px solid #383838;
+      background: #252525;
+      color: #fff;
+      border-radius: 10px;
+      font-weight: 700;
+      font-size: 14px;
+      padding: 12px 8px;
+      cursor: pointer;
+      flex: 1;
+    }
+    button:active { background: #3a3a3a; transform: scale(0.98); }
+    .btn-connected { border-color: #2ea043; color: #56d364; }
+    .btn-rec-start { background: #1f6feb; border-color: #388bfd; font-size: 15px; flex: 2; }
+    .btn-rec-stop { background: #da3633; border-color: #f85149; font-size: 15px; flex: 2; }
+    .timer-box {
+      background: #1b1b1b;
+      border: 1px solid #2e2e2e;
+      border-radius: 10px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 18px;
+      font-weight: 700;
+      padding: 0 12px;
+      flex: 1;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 8px;
+    }
+    .card {
+      background: #1b1b1b;
+      border: 1px solid #2e2e2e;
+      border-radius: 12px;
+      padding: 10px 6px;
+      text-align: center;
+    }
+    .card-title { font-size: 10px; font-weight: 700; color: #999; letter-spacing: 0.5px; }
+    .card-val { font-size: 36px; font-weight: 800; line-height: 1.15; margin: 2px 0; }
+    .card-unit { font-size: 10px; font-weight: 700; color: #777; }
+    .hr { color: #ff4d4d; }
+    .pwr { color: #4da6ff; }
+    .tgt { color: #4dff88; }
+    .kcal { color: #ffaa33; }
+
+    .chart-wrap {
+      flex: 1;
+      min-height: 200px;
+      background: #1a1a1a;
+      border: 1px solid #333;
+      border-radius: 12px;
+      padding: 4px;
+      display: flex;
+    }
+    canvas { width: 100%; height: 100%; display: block; }
+
+    .erg-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+    }
+    .erg-grid button { font-size: 16px; padding: 14px 0; background: #222; }
+    #status {
+      text-align: center;
+      font-size: 12px;
+      color: #888;
+      padding-bottom: 6px;
+      word-break: break-word;
+    }
+  </style>
+</head>
+<body>
+
+  <!-- Connexion Bluetooth -->
+  <div class="row">
+    <button id="btn-hr">Connect Garmin HR</button>
+    <button id="btn-tr">Connect D100</button>
+  </div>
+
+  <!-- Enregistrement + Chrono -->
+  <div class="row">
+    <button id="btn-rec" class="btn-rec-start">▶ Démarrer Training</button>
+    <div id="timer" class="timer-box">00:00:00</div>
+  </div>
+
+  <!-- 4 Cartes Métriques -->
+  <div class="grid">
+    <div class="card">
+      <div class="card-title">FRÉQUENCE CARDIAQUE</div>
+      <div id="hr-val" class="card-val hr">--</div>
+      <div class="card-unit">BPM</div>
+    </div>
+    <div class="card">
+      <div class="card-title">PUISSANCE EN DIRECT</div>
+      <div id="pwr-val" class="card-val pwr">--</div>
+      <div class="card-unit">WATTS</div>
+    </div>
+    <div class="card">
+      <div class="card-title">CIBLE ERG</div>
+      <div id="tgt-val" class="card-val tgt">150</div>
+      <div class="card-unit">WATTS</div>
+    </div>
+    <div class="card">
+      <div class="card-title">CALORIES EST.</div>
+      <div id="kcal-val" class="card-val kcal">0</div>
+      <div class="card-unit">KCAL</div>
+    </div>
+  </div>
+
+  <!-- Graphique Puissance & FC -->
+  <div class="chart-wrap">
+    <canvas id="chart"></canvas>
+  </div>
+
+  <!-- Contrôles ERG tactiles -->
+  <div class="erg-grid">
+    <button onclick="adjustWatts(-20)">-20 W</button>
+    <button onclick="adjustWatts(-10)">-10 W</button>
+    <button onclick="adjustWatts(-5)">-5 W</button>
+    <button onclick="adjustWatts(5)">+5 W</button>
+    <button onclick="adjustWatts(10)">+10 W</button>
+    <button onclick="adjustWatts(20)">+20 W</button>
+  </div>
+
+  <div id="status">Ouvrir dans Bluefy sur iPhone • Prêt</div>
+
+  <script>
+    const HISTORY_LEN = 300;
+    const HR_MIN = 60, HR_MAX = 200;
+
+    let targetWatts = 150;
+    let currentHr = null;
+    let currentWatts = 0;
+    let controlPointChar = null;
+
+    let recording = false;
+    let startTimeMs = null;
+    let startUtcIso = null;
+    let records = [];
+    let estimatedKcal = 0;
+
+    const plotData = {
+      watts: new Array(HISTORY_LEN).fill(0),
+      hr: new Array(HISTORY_LEN).fill(null)
+    };
+
+    const statusEl = document.getElementById("status");
+    const canvas = document.getElementById("chart");
+    const ctx = canvas.getContext("2d");
+
+    // 1. Connexion Ceinture Garmin
+    document.getElementById("btn-hr").addEventListener("click", async () => {
+      const btn = document.getElementById("btn-hr");
+      try {
+        btn.textContent = "Scan HR...";
+        const device = await navigator.bluetooth.requestDevice({
+          filters: [{ services: [0x180D] }]
+        });
+        const server = await device.gatt.connect();
+        const service = await server.getPrimaryService(0x180D);
+        const char = await service.getCharacteristic(0x2A37);
+
+        await char.startNotifications();
+        char.addEventListener("characteristicvaluechanged", (e) => {
+          const val = e.target.value;
+          const flags = val.getUint8(0);
+          const hr = (flags & 0x01) ? val.getUint16(1, true) : val.getUint8(1);
+          currentHr = hr;
+          document.getElementById("hr-val").textContent = hr;
+        });
+
+        btn.textContent = "HR Connecté ✓";
+        btn.classList.add("btn-connected");
+      } catch (err) {
+        btn.textContent = "Connect Garmin HR";
+        statusEl.textContent = "Erreur HR : " + err.message;
+      }
+    });
+
+    // 2. Connexion Van Rysel D100
+    document.getElementById("btn-tr").addEventListener("click", async () => {
+      const btn = document.getElementById("btn-tr");
+      try {
+        btn.textContent = "Scan D100...";
+        const device = await navigator.bluetooth.requestDevice({
+          filters: [{ services: [0x1826] }]
+        });
+        const server = await device.gatt.connect();
+        const service = await server.getPrimaryService(0x1826);
+
+        const dataChar = await service.getCharacteristic(0x2AD2);
+        await dataChar.startNotifications();
+        dataChar.addEventListener("characteristicvaluechanged", (e) => {
+          const val = e.target.value;
+          if (val.byteLength >= 6) {
+            const watts = val.getInt16(4, true);
+            currentWatts = watts;
+            document.getElementById("pwr-val").textContent = watts;
+          }
+        });
+
+        controlPointChar = await service.getCharacteristic(0x2AD9);
+        await controlPointChar.startNotifications();
+        await controlPointChar.writeValue(new Uint8Array([0x00]));
+
+        btn.textContent = "D100 Connecté ✓";
+        btn.classList.add("btn-connected");
+        await setErgWatts(targetWatts);
+      } catch (err) {
+        btn.textContent = "Connect D100";
+        statusEl.textContent = "Erreur D100 : " + err.message;
+      }
+    });
+
+    async function setErgWatts(watts) {
+      targetWatts = Math.max(0, watts);
+      document.getElementById("tgt-val").textContent = targetWatts;
+      if (!controlPointChar) return;
+
+      const buf = new ArrayBuffer(3);
+      const view = new DataView(buf);
+      view.setUint8(0, 0x05);
+      view.setInt16(1, targetWatts, true);
+      await controlPointChar.writeValue(buf);
+    }
+
+    function adjustWatts(delta) {
+      setErgWatts(targetWatts + delta);
+    }
+
+    // 3. Démarrer / Arrêter la séance
+    document.getElementById("btn-rec").addEventListener("click", () => {
+      const btn = document.getElementById("btn-rec");
+      if (!recording) {
+        recording = true;
+        records = [];
+        estimatedKcal = 0;
+        document.getElementById("kcal-val").textContent = "0";
+        startTimeMs = Date.now();
+        startUtcIso = new Date(startTimeMs).toISOString().replace(/\.\d{3}Z$/, "Z");
+        btn.textContent = "⏹ Stop & Sauver (.tcx)";
+        btn.className = "btn-rec-stop";
+        statusEl.textContent = "Enregistrement en cours...";
+      } else {
+        recording = false;
+        btn.textContent = "▶ Démarrer Training";
+        btn.className = "btn-rec-start";
+        exportTcx();
+      }
+    });
+
+    // 4. Graphique Canvas haute résolution (Retina iPhone)
+    function drawChart() {
+      const dpr = window.devicePixelRatio || 1;
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width < 50 || rect.height < 50) return;
+
+      canvas.width = rect.width * dpr;
+      canvas.height = rect.height * dpr;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      const w = rect.width;
+      const h = rect.height;
+      const padL = 38, padR = 34, padT = 28, padB = 20;
+      const plotW = w - padL - padR;
+      const plotH = h - padT - padB;
+
+      ctx.clearRect(0, 0, w, h);
+
+      const peakWatts = Math.max(300, ...plotData.watts);
+      const yMaxWatts = Math.ceil(peakWatts / 50) * 50;
+
+      const toX = (i) => padL + (i / (HISTORY_LEN - 1)) * plotW;
+      const wattsToY = (val) => padT + plotH - (Math.min(Math.max(0, val), yMaxWatts) / yMaxWatts) * plotH;
+      const hrToY = (val) => {
+        const clamped = Math.min(Math.max(val, HR_MIN), HR_MAX);
+        return padT + plotH - ((clamped - HR_MIN) / (HR_MAX - HR_MIN)) * plotH;
+      };
+
+      // Titres d'axes bien dégagés en haut
+      ctx.font = "bold 11px -apple-system, sans-serif";
+      ctx.fillStyle = "#4da6ff";
+      ctx.textAlign = "left";
+      ctx.fillText("— Puissance (W)", padL, 16);
+
+      ctx.fillStyle = "#ff4d4d";
+      ctx.textAlign = "right";
+      ctx.fillText("— FC (BPM)", padL + plotW, 16);
+
+      // Grille Watts (gauche)
+      ctx.font = "10px -apple-system, sans-serif";
+      ctx.strokeStyle = "#282828";
+      ctx.lineWidth = 1;
+      for (let step = 0; step <= yMaxWatts; step += 50) {
+        const y = wattsToY(step);
+        ctx.beginPath();
+        ctx.moveTo(padL, y);
+        ctx.lineTo(padL + plotW, y);
+        ctx.stroke();
+
+        ctx.fillStyle = "#4da6ff";
+        ctx.textAlign = "right";
+        ctx.fillText(step, padL - 5, y + 3);
+      }
+
+      // Échelle BPM (droite)
+      [80, 120, 160, 200].forEach((bpm) => {
+        const y = hrToY(bpm);
+        ctx.fillStyle = "#ff4d4d";
+        ctx.textAlign = "left";
+        ctx.fillText(bpm, padL + plotW + 5, y + 3);
+      });
+
+      ctx.fillStyle = "#777";
+      ctx.textAlign = "right";
+      ctx.fillText("5 dernières min", padL + plotW, h - 5);
+
+      // Courbe Puissance (bleue)
+      ctx.strokeStyle = "#4da6ff";
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      plotData.watts.forEach((val, i) => {
+        const x = toX(i), y = wattsToY(val);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+
+      // Courbe FC (rouge)
+      ctx.strokeStyle = "#ff4d4d";
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      let started = false;
+      plotData.hr.forEach((val, i) => {
+        if (val !== null) {
+          const x = toX(i), y = hrToY(val);
+          if (!started) { ctx.moveTo(x, y); started = true; }
+          else ctx.lineTo(x, y);
+        }
+      });
+      ctx.stroke();
+    }
+
+    // 5. Boucle 1 Hz
+    setInterval(() => {
+      plotData.watts.push(currentWatts);
+      plotData.watts.shift();
+      plotData.hr.push(currentHr);
+      plotData.hr.shift();
+      drawChart();
+
+      if (recording && startTimeMs !== null) {
+        const elapsed = Math.floor((Date.now() - startTimeMs) / 1000);
+        const h = String(Math.floor(elapsed / 3600)).padStart(2, "0");
+        const m = String(Math.floor((elapsed % 3600) / 60)).padStart(2, "0");
+        const s = String(elapsed % 60).padStart(2, "0");
+        document.getElementById("timer").textContent = `${h}:${m}:${s}`;
+
+        const wattsNow = Math.max(0, currentWatts || 0);
+        estimatedKcal += wattsNow / 1000;
+        document.getElementById("kcal-val").textContent = Math.round(estimatedKcal);
+
+        records.push({
+          time: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
+          hr: currentHr,
+          watts: wattsNow
+        });
+      }
+    }, 1000);
+
+    // 6. Export .tcx téléchargeable sur iPhone
+    function exportTcx() {
+      if (records.length === 0) {
+        statusEl.textContent = "Aucune donnée enregistrée.";
+        return;
+      }
+
+      const totalSeconds = records.length;
+      const totalCalories = Math.round(estimatedKcal);
+
+      const trackpoints = records.map((r) => {
+        const hrXml = r.hr !== null
+          ? `\n            <HeartRateBpm><Value>${Math.round(r.hr)}</Value></HeartRateBpm>`
+          : "";
+        return `          <Trackpoint>
+            <Time>${r.time}</Time>${hrXml}
+            <Extensions><ns3:TPX><ns3:Watts>${Math.round(r.watts)}</ns3:Watts></ns3:TPX></Extensions>
+          </Trackpoint>`;
+      }).join("\n");
+
+      const tcx = `<?xml version="1.0" encoding="UTF-8"?>
+<TrainingCenterDatabase
+  xmlns="http://www.garmin.com/xmlschemas/TrainingCenterDatabase/v2"
+  xmlns:ns3="http://www.garmin.com/xmlschemas/ActivityExtension/v2"
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  xsi:schemaLocation="http://www.garmin.com/xmlschemas/TrainingCenterDatabase/v2 http://www.garmin.com/xmlschemas/TrainingCenterDatabasev2.xsd">
+  <Activities>
+    <Activity Sport="Biking">
+      <Id>${startUtcIso}</Id>
+      <Lap StartTime="${startUtcIso}">
+        <TotalTimeSeconds>${totalSeconds}</TotalTimeSeconds>
+        <DistanceMeters>0.0</DistanceMeters>
+        <Calories>${totalCalories}</Calories>
+        <Intensity>Active</Intensity>
+        <TriggerMethod>Manual</TriggerMethod>
+        <Track>
+${trackpoints}
+        </Track>
+      </Lap>
+    </Activity>
+  </Activities>
+</TrainingCenterDatabase>`;
+
+      const now = new Date();
+      const stamp = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}_${String(now.getHours()).padStart(2, "0")}h${String(now.getMinutes()).padStart(2, "0")}`;
+      const filename = `D100_${stamp}.tcx`;
+
+      const blob = new Blob([tcx], { type: "application/vnd.garmin.tcx+xml" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+
+      statusEl.textContent = `Fichier prêt (${totalCalories} kcal) : ${filename}`;
+    }
+
+    window.addEventListener("resize", drawChart);
+    drawChart();
+  </script>
+</body>
+</html>
